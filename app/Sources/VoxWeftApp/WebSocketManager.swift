@@ -17,8 +17,16 @@ final class WebSocketManager: NSObject, URLSessionWebSocketDelegate {
     func connect(to urlString: String) {
         disconnect()
 
-        guard let url = URL(string: urlString) else {
-            onDisconnected?("Invalid URL")
+        // 2026-12-25：只接受 ws:// 或 wss://。否则 URLSession.webSocketTask(with:)
+        // 会抛出 Objective-C 异常（"WebSocket tasks can only be created with ws or
+        // wss schemes"），异常穿过 Swift 并发帧后会破坏主线程执行器状态，随后
+        // SwiftUI 命中检测里的 MainActor.assumeIsolated 就会 EXC_BAD_ACCESS 闪退。
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "ws" || scheme == "wss",
+              let host = url.host, !host.isEmpty else {
+            onDisconnected?("无效地址（需要 ws:// 或 wss:// 开头）")
             return
         }
 
@@ -72,7 +80,7 @@ final class WebSocketManager: NSObject, URLSessionWebSocketDelegate {
                     webSocketTask: URLSessionWebSocketTask,
                     didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
                     reason: Data?) {
-        let msg = reason.flatMap { String(data: $0, encoding: .utf8) } ?? "closed"
+        let msg = reason.flatMap { String(data: $0, encoding: .utf8) } ?? "已关闭"
         onDisconnected?(msg)
     }
 
@@ -105,7 +113,7 @@ final class WebSocketManager: NSObject, URLSessionWebSocketDelegate {
                     self.startReceiving()
                 }
             case .failure:
-                self.onDisconnected?("Connection lost")
+                self.onDisconnected?("连接已断开")
             }
         }
     }
@@ -115,7 +123,7 @@ final class WebSocketManager: NSObject, URLSessionWebSocketDelegate {
             self?.pingTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
                 self?.task?.sendPing { error in
                     if error != nil {
-                        self?.onDisconnected?("Ping failed")
+                        self?.onDisconnected?("心跳失败")
                     }
                 }
             }
