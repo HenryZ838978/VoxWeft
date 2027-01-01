@@ -275,9 +275,25 @@ def _load_db_voices_sync():
             log.warning("voice %s not installed: %s", r["id"], e)
 
 
+def _load_selector_voices_sync():
+    """音色（2026-12-25）：安装侧栏「音色」可选的参考音色。
+    ~/VoxWeft/voices/male.wav → "male"，female.wav → "female"，
+    my_voice.wav（用户导入的录音）→ "custom"。缺文件就跳过。"""
+    d = Path.home() / "VoxWeft" / "voices"
+    for vid, name in (("male", "male.wav"), ("female", "female.wav"), ("custom", "my_voice.wav")):
+        wav = d / name
+        if not wav.exists():
+            continue
+        try:
+            _install_voice_prompt_sync(wav.read_bytes(), vid)
+        except Exception as e:  # noqa: BLE001
+            log.warning("selector voice %s not installed: %s", vid, e)
+
+
 def _load_default_voice_sync():
     _load_db_voices_sync()
     _load_voice_dir_sync()
+    _load_selector_voices_sync()
     if not _voice_prompt_wav:
         if not _voices:
             log.info("no VOXWEFT_VOICE_PROMPT_WAV / VOXWEFT_VOICE_DIR — zero-shot voice until /add_prompt")
@@ -533,9 +549,12 @@ async def chat_completions(req: Request):
     lang = body.get("language")
     hotwords = body.get("hotword") or []
     asr = await _get_asr()
+    # 自动互译（2027-01-01）：language="detect" 让 Qwen3-ASR 自己判断语种，
+    # 并在返回里带上检测到的语种（language <detected><asr_text>…）。
+    detect = isinstance(lang, str) and lang.strip().lower() == "detect"
     # Auto-LID is unreliable on 1–3 s clips (Lao↔Thai), so the runtime always
     # sends an explicit language; direct HTTP callers get a configurable default.
-    if lang in (None, "", "auto"):
+    if not detect and lang in (None, "", "auto"):
         lang = os.environ.get("VOXWEFT_ASR_DEFAULT_LANG", "Chinese")
     from voxweft.runtime.router import FLORES_TO_NAME, normalize, whisper_lang
     code = normalize(str(lang))
@@ -544,6 +563,16 @@ async def chat_completions(req: Request):
     # Both models are thread-pinned (MLX is not thread-safe); ASR has its own
     # executor so it never queues behind a long TTS generation.
     loop = asyncio.get_running_loop()
+    if detect:
+        res = await loop.run_in_executor(
+            _asr_executor,
+            lambda: asr.generate(audio, language=None, hotwords=hotwords))
+        text = getattr(res, "text", str(res)).strip()
+        detected = getattr(res, "language", None)
+        if isinstance(detected, (list, tuple)):
+            detected = detected[0] if detected else None
+        return {"choices": [{"message": {
+            "content": f"language {detected or 'unknown'}<asr_text>{text}"}}]}
     hint = _asr_language_hint(asr, name)
     have_whisper = _whisper is not None or (WHISPER_DIR / "config.json").exists()
     if hint is not None or not have_whisper:

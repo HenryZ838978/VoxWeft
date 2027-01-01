@@ -94,6 +94,20 @@ QWEN3_ASR_LANGS = {ZH, VIE, THA, ENG, IND, MSA, DEU, FRA, SPA, ITA, POR, RUS, JP
 # SEA 语系（不含中文）—— 用于判断是否走 NLLB 直译
 SEA_LANGS = {LAO, THA, KHM, MYA, VIE, IND, MSA}
 
+# ── Hy-MT3 的全部 102 种语言（0.3.0）──────────────────────────────────────────
+# 表本体在 languages.py（编码、英文名、中文名逐字取自 Hy-MT3 模型卡）。
+# 这里把它并入上面几张老表：别名 → 内部码、内部码 → 中文名（中文 prompt 用）、
+# 内部码 → 英文名（英文 prompt 用）、内部码 → Qwen3-ASR 官方语言标签。
+from voxweft.runtime import languages as _L   # noqa: E402
+
+ZHT = "zho_Hant"                              # 繁体中文（Hy-MT3 码 zh-TR）
+LANG_ALIASES.update(_L.ALIASES)
+for _i in _L.BY_INTERNAL.values():
+    LANG_DISPLAY[_i["internal"]] = _i["zh"]
+    FLORES_TO_NAME[_i["internal"]] = _i["en"]
+ASR_LABELS = {i["internal"]: i["asr"] for i in _L.BY_INTERNAL.values() if i["asr"]}
+QWEN3_ASR_LANGS = set(ASR_LABELS)
+
 
 def normalize(code: str) -> str:
     """任意写法 → FLORES-200。认不出就原样返回（让下游报错，不静默猜）。"""
@@ -149,15 +163,34 @@ def route_asr(src_lang: str, hotwords: list[str] | None = None,
         hw = list(default_hotwords.get(code, []))
 
     if code in QWEN3_ASR_LANGS:
-        return ASRRoute("qwen3asr", FLORES_TO_NAME[code], hw)
+        return ASRRoute("qwen3asr", ASR_LABELS[code], hw)
     return ASRRoute("whisper", whisper_lang(code), hw)
+
+
+def asr_supported(code: str) -> bool:
+    """True when this source language can actually be recognised: Qwen3-ASR
+    ships it, or Whisper is installed and has a two-letter code for it."""
+    code = normalize(code)
+    if code in QWEN3_ASR_LANGS:
+        return True
+    import os
+    from pathlib import Path
+    wdir = Path(os.environ.get("VOXWEFT_WHISPER_MODEL", str(
+        Path(os.environ.get("VOXWEFT_MODEL_DIR", "~/.voxweft/models")).expanduser()
+        / "whisper-large-v3-turbo")))
+    return (wdir / "config.json").exists() and len(whisper_lang(code)) == 2
+
+
+def tts_supported(code: str) -> str:
+    """'full' | 'experimental' | 'none' (see languages.py)."""
+    return _L.tts_level(normalize(code))
 
 
 def whisper_lang(code: str) -> str:
     """Whisper takes ISO-639-1 two-letter codes, not FLORES."""
     return {
         ENG: "en", IND: "id", MSA: "ms", VIE: "vi",
-        THA: "th", LAO: "lo", KHM: "km", MYA: "my", ZH: "zh",
+        THA: "th", LAO: "lo", KHM: "km", MYA: "my", ZH: "zh", "zho_Hant": "zh",
         DEU: "de", FRA: "fr", SPA: "es", ITA: "it", POR: "pt", RUS: "ru",
         JPN: "ja", KOR: "ko", ARA: "ar",
     }.get(code, code)
@@ -256,6 +289,10 @@ class SessionRoutes:
         self.translate = route_translate(
             self.src, self.tgt, use_llm_translator, use_llm_zh_to_sea)
         self.voice_role = voice_role or DEFAULT_VOICE
+        # 能力标记：源语言能不能听写、两侧能不能朗读。App 和 orchestrator 都看它。
+        self.asr_ok = asr_supported(self.src)
+        self.tts_src = tts_supported(self.src)
+        self.tts_tgt = tts_supported(self.tgt)
 
     def voice_id(self, role: str | None = None) -> str:
         """Voice to ask the bridge for. Convention: `<tgt-iso>_tgt` for the
@@ -266,14 +303,27 @@ class SessionRoutes:
         if r == "source":
             # Mic-free demo: the *source* text read aloud in the source
             # language's designed speaker voice, before the interpretation.
-            return f"{whisper_lang(self.src)}_src"
+            return f"{self._voice_lang(self.src)}_src"
         suffix = "agent" if r.startswith("agent") else "tgt"
-        return f"{whisper_lang(self.tgt)}_{suffix}"
+        return f"{self._voice_lang(self.tgt)}_{suffix}"
+
+    # Designed voices shipped in samples/voices (11 languages). Any other
+    # language is spoken with a neutral shipped voice (cross-lingual cloning):
+    # the Chinese voice for Chinese varieties, the English one for the rest.
+    _VOICE_LANGS = {"de", "en", "es", "fr", "id", "ja", "ko", "ms", "th", "vi", "zh"}
+
+    @classmethod
+    def _voice_lang(cls, code: str) -> str:
+        iso = whisper_lang(code)
+        if iso in cls._VOICE_LANGS:
+            return iso
+        return "zh" if code in (ZH, ZHT, "yue") else "en"
 
     def describe(self) -> str:
+        tts = {"full": "full", "experimental": "exp", "none": "none"}[self.tts_tgt]
         return (f"{display(self.src)}→{display(self.tgt)} "
-                f"[{self.mode}] ASR={self.asr.backend} "
-                f"MT={self.translate.backend} voice={self.voice_role}")
+                f"[{self.mode}] ASR={self.asr.backend if self.asr_ok else 'none'} "
+                f"MT={self.translate.backend} voice={self.voice_role} TTS={tts}")
 
     def __repr__(self):
         return f"SessionRoutes({self.describe()})"

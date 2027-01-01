@@ -116,13 +116,15 @@ def _bridge_asr(audio: np.ndarray, language: str | None, hotwords) -> dict:
         "messages": [{"role": "user", "content": [
             {"type": "audio_url", "audio_url": {"url": url}}]}],
         "audio_duration_sec": len(audio) / 16000,
-        "language": language or "chinese",
+        "language": language or "chinese",   # "detect" = Qwen3-ASR 自动判断语种
         "hotword": list(hotwords or []),
     })
     r.raise_for_status()
     content = r.json()["choices"][0]["message"]["content"]
-    _, sep, text = content.partition("<asr_text>")
+    prefix, sep, text = content.partition("<asr_text>")
+    detected = prefix[len("language "):].strip() if sep and prefix.startswith("language ") else None
     return {"text": (text if sep else content).strip(),
+            "language": detected,
             "latency_ms": (time.perf_counter() - t0) * 1000}
 
 
@@ -460,7 +462,10 @@ async def ws_voice_v2(ws: WebSocket, token: str = Query(default="")):
                 state["hotwords"] = obj.get("hotwords") or []
                 orch = await _build_orch()
                 ack = {"type": "session_config_ack", "success": not orch.llm_missing,
-                       "mode": state["mode"], "routes": orch.routes.describe()}
+                       "mode": state["mode"], "routes": orch.routes.describe(),
+                       "src_asr": orch.routes.asr_ok,
+                       "src_tts": orch.routes.tts_src,
+                       "tgt_tts": orch.routes.tts_tgt}
                 if orch.llm_missing:
                     ack["error"] = "agent mode needs an LLM (set VOXWEFT_LLM_DIR)"
                 await send_json(ack)
@@ -573,9 +578,27 @@ async def _text_turn(orch, text: str, send_json, speak_source: bool = True):
             # it in the target voice (the "interpreter"). A microphone session
             # has a real speaker and skips the first half. The client can
             # opt out with speak_source=false.
-            if speak_source:
+            if speak_source and orch.mode != "auto":
                 await send_json({"type": "source_audio", "seq": 0, "text": text})
                 await orch._synth_and_send(0, text, "source")
+            if orch.mode == "auto":
+                # 自动互译：文字输入按语言对 A/B（session 的 src/tgt）判断方向。
+                # 没有 ASR 语种，靠文字系统和拉丁字母语言的常用词。
+                from voxweft.runtime.orchestrator import detect_pair_direction
+                a_src, a_tgt, _why = detect_pair_direction(text, None, orch.routes.src, orch.routes.tgt)
+                if speak_source:
+                    await send_json({"type": "source_audio", "seq": 0, "text": text})
+                    await orch._synth_and_send(0, text, "source")
+                tr = await orch._run_blocking(orch.engines["translate"].translate,
+                                              text, a_src, a_tgt)
+                await send_json({"type": "translation", "seq": 0, "src": text,
+                                 "text": tr.get("text", ""),
+                                 "src_lang": a_src, "tgt_lang": a_tgt,
+                                 "latency_ms": round(tr.get("latency_ms", 0))})
+                await orch._synth_and_send(0, tr.get("text", ""), orch.routes.voice_role,
+                                           tgt_lang=a_tgt)
+                await send_json({"type": "turn_end", "sentences": 1, "total_ms": 0})
+                return
             tr = await orch._run_blocking(orch.engines["translate"].translate,
                                           text, orch.routes.src, orch.routes.tgt)
             await send_json({"type": "translation", "seq": 0, "src": text,
