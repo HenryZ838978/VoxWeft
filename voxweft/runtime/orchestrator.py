@@ -26,6 +26,8 @@ from typing import Awaitable, Callable, Optional
 import numpy as np
 
 from voxweft.runtime import router as LR
+from voxweft.runtime.timestretch import WsolaStretch, get_speed
+from pathlib import Path
 from voxweft.runtime.segmenter import IncrementalSegmenter, CommittedSegment
 
 log = logging.getLogger("voxweft.v2")
@@ -291,13 +293,28 @@ class Orchestrator:
         """一段话：ASR → 翻译 → TTS。级联由 worker 串行保证顺序。"""
         t0 = time.perf_counter()
 
-        asr_res = await self._run_blocking(self._transcribe, seg.audio)
+        auto = self.mode == "auto"
+        if auto:
+            asr_res = await self._run_blocking(self._transcribe_auto, seg.audio)
+        else:
+            asr_res = await self._run_blocking(self._transcribe, seg.audio)
         if self._cancel.is_set():
             raise _Cancelled()
         src_text = (asr_res.get("text") or "").strip()
-        await self.send_json({
-            "type": "asr", "seq": seq, "text": src_text,
-            "latency_ms": round(asr_res.get("latency_ms", 0))})
+        auto_dir = None
+        if auto:
+            d_src, d_tgt, why = detect_pair_direction(
+                src_text, asr_res.get("language"), self.routes.src, self.routes.tgt)
+            auto_dir = (d_src, d_tgt)
+            log.info("auto seq=%d pair=%s⇄%s asr_language=%r → %s→%s (%s)", seq,
+                     _hy_code(self.routes.src), _hy_code(self.routes.tgt),
+                     asr_res.get("language"), *auto_dir, why)
+        asr_ev = {"type": "asr", "seq": seq, "text": src_text,
+                  "latency_ms": round(asr_res.get("latency_ms", 0))}
+        if auto_dir:
+            asr_ev.update(src_lang=auto_dir[0], tgt_lang=auto_dir[1],
+                          asr_language=asr_res.get("language"))
+        await self.send_json(asr_ev)
         if not src_text:
             return
 
@@ -320,7 +337,7 @@ class Orchestrator:
         #
         # 注意这一段在故障注入**之后**：演练兜底时要能看到翻译真的崩了，
         # 底本抢在前面会把演练变成空跑。
-        hit = self.canon.get(canon_key(src_text)) if self.canon else None
+        hit = self.canon.get(canon_key(src_text)) if self.canon and not auto else None
         if hit:
             log.info("📖 底本命中 seq=%d：%s", seq, hit[:40])
             await self.send_json({
@@ -333,18 +350,21 @@ class Orchestrator:
                     "total_ms": round((time.perf_counter() - t0) * 1000)})
             return
 
+        mt_src, mt_tgt = auto_dir if auto_dir else (self.routes.src, self.routes.tgt)
         tr = await self._run_blocking(
             self.engines["translate"].translate,
-            src_text, self.routes.src, self.routes.tgt)
+            src_text, mt_src, mt_tgt)
         if self._cancel.is_set():
             raise _Cancelled()
         tgt_text = (tr.get("text") or "").strip()
         if self._fault == "empty":
             log.warning("⚠️ 故障注入生效：empty（seq=%d）", seq)
             tgt_text = ""
-        await self.send_json({
-            "type": "translation", "seq": seq, "src": src_text,
-            "text": tgt_text, "latency_ms": round(tr.get("latency_ms", 0))})
+        tr_ev = {"type": "translation", "seq": seq, "src": src_text,
+                 "text": tgt_text, "latency_ms": round(tr.get("latency_ms", 0))}
+        if auto_dir:
+            tr_ev.update(src_lang=auto_dir[0], tgt_lang=auto_dir[1])
+        await self.send_json(tr_ev)
         if not tgt_text:
             # Translators report failure as {"text": "", "error": ...} rather
             # than raising (e.g. NLLB fallback with torch not installed).
@@ -360,7 +380,8 @@ class Orchestrator:
                     "total_ms": round((time.perf_counter() - t0) * 1000)})
             return
 
-        await self._synth_and_send(seq, tgt_text, self.routes.voice_role)
+        await self._synth_and_send(seq, tgt_text, self.routes.voice_role,
+                                   tgt_lang=auto_dir[1] if auto_dir else None)
         if seq == self._seq:
             await self.send_json({
                 "type": "turn_end", "sentences": 1,
@@ -443,9 +464,17 @@ class Orchestrator:
 
     # ── 共享：ASR / TTS ─────────────────────────────────────────────────────
 
+    def _transcribe_auto(self, audio: np.ndarray) -> dict:
+        """自动互译：Qwen3-ASR 不给语种提示，自行判断语种（返回 language）。"""
+        eng = self.engines.get("qwen3asr") or self.engines["asr"]
+        return eng.transcribe(audio, language="detect", hotwords=None)
+
     def _transcribe(self, audio: np.ndarray) -> dict:
         """按 LanguageRouter 选的后端做识别。阻塞，由 run_blocking 包。"""
         route = self.routes.asr
+        if not self.routes.asr_ok:
+            raise RuntimeError(
+                f"源语言「{LR.display(self.routes.src)}」暂不支持语音识别，请改用文字输入")
         if route.backend == "qwen3asr":
             eng = self.engines.get("qwen3asr") or self.engines["asr"]
         else:
@@ -455,16 +484,26 @@ class Orchestrator:
                 eng = self.engines.get("qwen3asr") or self.engines["asr"]
         return eng.transcribe(audio, language=route.lang, hotwords=route.hotwords)
 
-    async def _synth_and_send(self, seq: int, text: str, voice_role: str) -> None:
+    async def _synth_and_send(self, seq: int, text: str, voice_role: str,
+                              tgt_lang: Optional[str] = None) -> None:
         """流式 TTS：边合成边发，首块一出来就 audio_start。
 
         全程持锁——见 `_synth_lock`。串行 worker 下这把锁不争用，它防的是
         兜底通道那条并行路径。
         """
+        # 没有可靠 TTS 的语言只出文字：与其让 VoxCPM2 念出乱码，不如不念。
+        # 「source」角色念的是源语言，其余念目标语言。
+        lang = self.routes.src if voice_role == "source" else (tgt_lang or self.routes.tgt)
+        if LR.tts_supported(lang) == "none":
+            await self.send_json({"type": "tts_skipped", "seq": seq,
+                                  "lang": LR.display(lang), "role": voice_role,
+                                  "reason": "no_tts"})
+            return
         async with self._synth_lock:
-            await self._synth_locked(seq, text, voice_role)
+            await self._synth_locked(seq, text, voice_role, tgt_lang=tgt_lang)
 
-    async def _synth_locked(self, seq: int, text: str, voice_role: str) -> None:
+    async def _synth_locked(self, seq: int, text: str, voice_role: str,
+                            tgt_lang: Optional[str] = None) -> None:
         tts = self.engines["tts"]
         aq: asyncio.Queue = asyncio.Queue()
         spoken = text or ""
@@ -479,6 +518,11 @@ class Orchestrator:
                 # registered voice (VOXWEFT_VOICE_DIR/<lang>_tgt.wav), then
                 # any voice named after the role, else the bridge default.
                 voice = self.routes.voice_id(voice_role)
+                if tgt_lang and voice_role != "source":
+                    # 自动互译：默认音色按本句的目标语言选（en_tgt / zh_tgt）。
+                    voice = f"{LR.SessionRoutes._voice_lang(LR.normalize(tgt_lang))}_tgt"
+                # 音色（2026-12-25）：~/VoxWeft/tts_voice 每句开始时读一次，切换后下一句即生效。
+                voice = _selected_voice(voice)
                 try:
                     it = tts.synthesize_stream(spoken, voice)
                 except TypeError:          # engines that predate the voice arg
@@ -533,6 +577,27 @@ class Orchestrator:
     async def _synth_consume(self, seq, aq, gen0, abort_stream) -> None:
         started = False
         n = 0
+        # 语速（2026-12-09）：对 TTS 输出做保持音调的流式时间拉伸。
+        # 速度取 ~/VoxWeft/tts_speed（应用侧栏「语速」滑块写入）→ env VOXWEFT_TTS_SPEED → 0.85，每句开始时读一次。
+        speed = get_speed()
+        stretch = WsolaStretch(speed, sr=OUT_SR)
+        if not stretch.bypass:
+            log.info("synth seq=%d tts speed=%.2f", seq, speed)
+
+        async def _emit(arr: np.ndarray, first) -> None:
+            nonlocal started, n
+            if arr.size == 0:
+                return
+            if not started:
+                await self.send_json({
+                    "type": "audio_start", "seq": seq,
+                    "sample_rate": OUT_SR, "streamed": True,
+                    "tts_latency_ms": round(first or 0)})
+                started = True
+            i16 = (np.clip(arr, -1, 1) * 32767).astype(np.int16)
+            n += len(i16)
+            await self.send_bytes(i16.tobytes())
+
         while True:
             kind, val, first = await aq.get()
             if kind == "chunk":
@@ -540,17 +605,14 @@ class Orchestrator:
                     abort_stream()
                     log.info("synth seq=%d cut by interrupt after %.1fs", seq, n / OUT_SR)
                     break
-                if not started:
-                    await self.send_json({
-                        "type": "audio_start", "seq": seq,
-                        "sample_rate": OUT_SR, "streamed": True,
-                        "tts_latency_ms": round(first or 0)})
-                    started = True
                 arr = val if isinstance(val, np.ndarray) else np.asarray(val)
-                i16 = (np.clip(arr, -1, 1) * 32767).astype(np.int16)
-                n += len(i16)
-                await self.send_bytes(i16.tobytes())
+                await _emit(stretch.process(arr.astype(np.float32, copy=False)), first)
             elif kind == "done":
+                await _emit(stretch.flush(), first)
+                if not stretch.bypass:
+                    log.info("synth seq=%d tts speed=%.2f samples in=%d out=%d (x%.3f)",
+                             seq, speed, stretch.in_total, stretch.out_total,
+                             stretch.out_total / max(stretch.in_total, 1))
                 if started:
                     await self.send_json({
                         "type": "audio_end", "seq": seq, "samples": n,
@@ -621,3 +683,294 @@ def _first_sent_end(s: str) -> int:
         if ch in _SENT_END:
             return i
     return -1
+
+
+# ── 音色（2026-12-25）────────────────────────────────────────────────────────
+# 应用侧栏「音色」写入 ~/VoxWeft/tts_voice：default / male / female / custom。
+# male、female、custom 由 bridge 启动时从 ~/VoxWeft/voices/ 安装；custom 也可由
+# 应用导入录音后直接 POST /add_prompt 注册。
+_VOICE_FILE = Path.home() / "VoxWeft" / "tts_voice"
+_CUSTOM_VOICE_WAV = Path.home() / "VoxWeft" / "voices" / "my_voice.wav"
+_VOICE_MODES = ("default", "male", "female", "custom")
+
+
+def _bridge_url() -> str:
+    return os.environ.get("VOXWEFT_BRIDGE_URL", "http://localhost:8133").rstrip("/")
+
+
+def _bridge_voice_ids() -> set:
+    import requests
+    d = requests.get(f"{_bridge_url()}/voices", timeout=5).json()
+    return {v.get("external_id") for v in d.get("voices", [])}
+
+
+def _register_custom_voice() -> bool:
+    import base64
+    import requests
+    try:
+        wav = _CUSTOM_VOICE_WAV.read_bytes()
+        r = requests.post(f"{_bridge_url()}/add_prompt", timeout=60,
+                          json={"external_id": "custom",
+                                "wav_base64": base64.b64encode(wav).decode("ascii")})
+        ok = r.status_code == 200 and bool(r.json().get("installed"))
+        if not ok:
+            log.warning("custom voice registration failed: HTTP %s %s", r.status_code, r.text[:200])
+        return ok
+    except Exception as e:  # noqa: BLE001
+        log.warning("custom voice registration failed: %s", e)
+        return False
+
+
+def _selected_voice(default_voice):
+    """Return the voice id for this utterance, honouring ~/VoxWeft/tts_voice."""
+    try:
+        raw = _VOICE_FILE.read_text(encoding="utf-8").strip().lower()
+    except OSError:
+        return default_voice
+    mode = raw.split()[0] if raw else "default"
+    if mode not in _VOICE_MODES or mode == "default":
+        return default_voice
+    try:
+        ids = _bridge_voice_ids()
+    except Exception as e:  # noqa: BLE001
+        log.warning("cannot query bridge voices (%s); using %s", e, default_voice)
+        return default_voice
+    if mode in ("male", "female"):
+        if mode in ids:
+            return mode
+        log.warning("voice %s not installed on bridge; using %s", mode, default_voice)
+        return default_voice
+    # custom：没有导入的录音文件时回到默认音色
+    if not _CUSTOM_VOICE_WAV.exists():
+        return default_voice
+    if "custom" in ids:
+        return "custom"
+    if _register_custom_voice():
+        log.info("custom voice registered from %s", _CUSTOM_VOICE_WAV)
+        return "custom"
+    return default_voice
+
+
+
+# ── 可选语言对的自动互译（2027-01-01 pair）──────────────────────────────────
+# mode="auto"：会话的 src_lang / tgt_lang 就是语言对 A / B（默认 zh / en）。
+# 每段话判断说的是 A 还是 B，然后翻译成另一种。
+#   1. Qwen3-ASR 检测到的语种是主信号：正好是 A 或 B 就直接采用。
+#   2. 粤语与普通话：ASR 的 Cantonese / Chinese 区分；ASR 没给出时看粤语特征字。
+#   3. ASR 缺失或不在 A、B 之内时，用文字系统判断（假名、谚文、汉字、西里尔、
+#      阿拉伯字母、泰文……），文字系统能唯一指向 A 或 B 就采用。
+#   4. 两种候选同属一个文字系统（如 en/fr）而 ASR 给出第三种语言时，按语系
+#      选更接近的那个；仍分不出就按 A→B。
+from voxweft.runtime import languages as _LANGS
+
+def _hy_code(code: str) -> str:
+    """任意写法 → Hy-MT3 代码（zh、en、ja、zh-TR…）。"""
+    internal = LR.normalize(code)
+    info = _LANGS.BY_INTERNAL.get(internal)
+    if info:
+        return info["code"]
+    info = _LANGS.BY_CODE.get(str(code).strip())
+    return info["code"] if info else str(code).strip()
+
+_ASR_LABEL_TO_HY = {}
+for _c, _lab in _LANGS.ASR_LABEL.items():
+    _ASR_LABEL_TO_HY.setdefault(_lab.lower(), _c)
+_ASR_LABEL_TO_HY["chinese"] = "zh"
+
+_HAN = ((0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xF900, 0xFAFF), (0x20000, 0x2FA1F))
+
+def _in(cp, ranges):
+    return any(a <= cp <= b for a, b in ranges)
+
+def _char_script(ch: str) -> Optional[str]:
+    cp = ord(ch)
+    if _in(cp, _HAN):
+        return "han"
+    if 0x3040 <= cp <= 0x30FF or 0x31F0 <= cp <= 0x31FF:
+        return "kana"
+    if 0xAC00 <= cp <= 0xD7AF or 0x1100 <= cp <= 0x11FF or 0x3130 <= cp <= 0x318F:
+        return "hangul"
+    if 0x0400 <= cp <= 0x052F:
+        return "cyrillic"
+    if 0x0600 <= cp <= 0x06FF or 0x0750 <= cp <= 0x077F or 0x08A0 <= cp <= 0x08FF or 0xFB50 <= cp <= 0xFDFF or 0xFE70 <= cp <= 0xFEFF:
+        return "arabic"
+    if 0x0E00 <= cp <= 0x0E7F:
+        return "thai"
+    if 0x0370 <= cp <= 0x03FF or 0x1F00 <= cp <= 0x1FFF:
+        return "greek"
+    if 0x0590 <= cp <= 0x05FF:
+        return "hebrew"
+    if 0x0900 <= cp <= 0x097F:
+        return "devanagari"
+    if ch.isalpha() and ("LATIN" in unicodedata.name(ch, "")):
+        return "latin"
+    return None
+
+# 每种语言书写时会出现的文字系统。
+_LANG_SCRIPTS = {
+    "zh": {"han"}, "zh-TR": {"han"}, "yue": {"han"},
+    "ja": {"han", "kana"}, "ko": {"hangul", "han"},
+    "ru": {"cyrillic"}, "mk": {"cyrillic"},
+    "ar": {"arabic"}, "fa": {"arabic"},
+    "th": {"thai"}, "el": {"greek"}, "hi": {"devanagari"},
+}
+
+def _scripts_of(lang: str) -> set:
+    return _LANG_SCRIPTS.get(lang, {"latin"})
+
+def _script_counts(text: str) -> dict:
+    counts: dict = {}
+    for ch in text or "":
+        s = _char_script(ch)
+        if s:
+            counts[s] = counts.get(s, 0) + 1
+    return counts
+
+# 粤语特征字 / 词（普通话书面语里基本不用）。
+_YUE_MARKERS = set("嘅咗喺啲冇佢哋嚟嘢咁啱睇唔嗰乜嘢㗎嘞喇喎噉嚿咩嘢")
+
+def _looks_cantonese(text: str) -> bool:
+    return any(ch in _YUE_MARKERS for ch in text or "")
+
+# 语系：ASR 给出第三种语言时，用来挑更接近的候选。
+_FAMILY = {
+    "en": "germanic", "de": "germanic", "nl": "germanic", "sv": "germanic", "da": "germanic",
+    "fr": "romance", "es": "romance", "pt": "romance", "it": "romance", "ro": "romance",
+    "ru": "slavic", "pl": "slavic", "cs": "slavic", "mk": "slavic",
+    "zh": "sinitic", "zh-TR": "sinitic", "yue": "sinitic",
+    "ja": "japanese", "ko": "korean",
+    "ar": "semitic", "fa": "iranian", "hi": "indic",
+    "id": "malayic", "ms": "malayic", "tl": "malayic",
+    "th": "tai", "vi": "vietic", "tr": "turkic",
+    "fi": "finnic", "hu": "uralic", "el": "greek",
+}
+
+# 拉丁字母语言的常用词，用于文字输入（没有 ASR 语种）时区分 en/fr 等。
+_LATIN_HINTS = {
+    "en": {"the", "and", "is", "are", "to", "of", "you", "i", "it", "that", "this", "have", "for", "with", "what", "please", "we", "my", "in", "on"},
+    "fr": {"le", "la", "les", "est", "une", "un", "des", "je", "vous", "et", "de", "du", "que", "pour", "pas", "nous", "bonjour", "merci", "avec", "dans", "il", "elle", "ce", "qui"},
+    "de": {"der", "die", "das", "und", "ist", "ich", "nicht", "ein", "eine", "zu", "mit", "sie", "wir", "bitte", "auch", "auf"},
+    "es": {"el", "los", "las", "es", "y", "que", "de", "por", "para", "una", "con", "hola", "gracias", "yo", "usted"},
+    "pt": {"o", "os", "as", "é", "e", "que", "de", "para", "uma", "com", "não", "você", "obrigado", "eu", "do", "da"},
+    "it": {"il", "la", "gli", "è", "e", "che", "di", "per", "una", "con", "non", "ciao", "grazie", "io", "sono"},
+    "nl": {"de", "het", "een", "en", "is", "ik", "niet", "van", "met", "je", "dat", "voor"},
+    "id": {"yang", "dan", "saya", "tidak", "ini", "itu", "dengan", "untuk", "ada", "apa"},
+    "ms": {"yang", "dan", "saya", "tidak", "ini", "itu", "dengan", "untuk", "ada", "apa"},
+    "tl": {"ang", "ng", "mga", "sa", "ako", "ay", "na", "hindi", "ito"},
+    "tr": {"ve", "bir", "bu", "için", "ben", "değil", "ile", "çok", "ne"},
+    "vi": {"và", "là", "tôi", "không", "của", "có", "này", "một", "bạn"},
+    "pl": {"i", "nie", "jest", "to", "się", "na", "że", "do", "z", "czy"},
+    "cs": {"a", "je", "se", "na", "to", "že", "jsem", "ne", "v"},
+    "sv": {"och", "är", "att", "det", "jag", "inte", "en", "ett", "på", "för"},
+    "da": {"og", "er", "at", "det", "jeg", "ikke", "en", "et", "på", "til"},
+    "fi": {"ja", "on", "ei", "että", "se", "minä", "olen", "tämä"},
+    "ro": {"și", "este", "nu", "de", "la", "în", "cu", "o", "un", "eu"},
+    "hu": {"és", "a", "az", "nem", "hogy", "egy", "van", "ez", "én"},
+}
+
+def _latin_hint(text: str, a: str, b: str) -> Optional[str]:
+    import re
+    words = re.findall(r"[^\W\d_]+", (text or "").lower())
+    if not words:
+        return None
+    sa = sum(w in _LATIN_HINTS.get(a, ()) for w in words)
+    sb = sum(w in _LATIN_HINTS.get(b, ()) for w in words)
+    if sa > sb:
+        return a
+    if sb > sa:
+        return b
+    return None
+
+def _asr_hy(asr_language) -> Optional[str]:
+    lang = asr_language
+    if isinstance(lang, (list, tuple)):
+        lang = lang[0] if lang else None
+    lang = str(lang or "").strip().lower()
+    if not lang or lang in ("unknown", "none"):
+        return None
+    if lang in _ASR_LABEL_TO_HY:
+        return _ASR_LABEL_TO_HY[lang]
+    if lang in _LANGS.BY_CODE:
+        return lang
+    return None
+
+def detect_pair_direction(text: str, asr_language, pair_a: str, pair_b: str) -> tuple:
+    """返回 (src, tgt, reason)。src 是判定说出的语言，tgt 是另一种。"""
+    a, b = _hy_code(pair_a), _hy_code(pair_b)
+    if a == b:
+        return a, b, "same-pair"
+    detected = _asr_hy(asr_language)
+    counts = _script_counts(text)
+    total = sum(counts.values())
+
+    def result(src, why):
+        return (src, b if src == a else a, why)
+
+    # 粤语 ⇄ 普通话：靠 ASR 的 Cantonese / Chinese，其次粤语特征字。
+    sinitic = {"zh", "zh-TR", "yue"}
+    if a in sinitic and b in sinitic and ("yue" in (a, b)):
+        yue_side = "yue"
+        zh_side = b if a == "yue" else a
+        if detected == "yue":
+            return result(yue_side, "asr-cantonese")
+        if detected == "zh":
+            if _looks_cantonese(text):
+                return result(yue_side, "asr-chinese+yue-markers")
+            return result(zh_side, "asr-chinese")
+        if detected is None or detected not in (a, b):
+            if _looks_cantonese(text):
+                return result(yue_side, "yue-markers")
+            if detected is None:
+                return result(zh_side, "default-mandarin")
+
+    # 1. ASR 主信号
+    if detected in (a, b):
+        # 日语转写一定含假名；若 ASR 说是中文而文本有假名，以文字为准。
+        if detected in sinitic and counts.get("kana", 0) > 0 and "ja" in (a, b):
+            return result("ja", "kana-overrides-asr")
+        if detected == "ja" and counts.get("kana", 0) == 0 and counts.get("han", 0) > 0 and (a in sinitic or b in sinitic) and "ja" in (a, b):
+            # 纯汉字的日语很少见；纯汉字更可能是中文。
+            other = b if a == "ja" else a
+            if other in sinitic:
+                return result(other, "han-only-overrides-ja")
+        return result(detected, "asr")
+
+    # 2. 文字系统
+    if total:
+        dominant = max(counts, key=counts.get)
+        if counts.get("kana", 0) > 0:
+            dominant = "kana" if "ja" in (a, b) or dominant == "kana" else dominant
+        if dominant == "han" and counts.get("kana", 0) > 0:
+            dominant = "kana"
+        if dominant == "hangul" or (counts.get("hangul", 0) > 0):
+            dominant = "hangul"
+        fits = [x for x in (a, b) if dominant in _scripts_of(x) or (dominant == "kana" and x == "ja")]
+        if dominant == "kana":
+            fits = [x for x in (a, b) if x == "ja"]
+        if len(fits) == 1:
+            return result(fits[0], f"script-{dominant}")
+        if len(fits) == 0:
+            # 文字系统不属于任何一方：看 ASR 的文字系统是否更接近某一方
+            pass
+        # 两种候选共享文字系统（拉丁字母等）
+        if len(fits) == 2 and dominant == "latin" and detected is None:
+            hint = _latin_hint(text, a, b)
+            if hint:
+                return result(hint, "latin-words")
+
+    # 3. ASR 给出第三种语言：按文字系统、语系找更接近的候选
+    if detected:
+        ds = _scripts_of(detected)
+        fits = [x for x in (a, b) if _scripts_of(x) & ds]
+        if detected in sinitic:
+            fits = [x for x in (a, b) if x in sinitic] or fits
+        if len(fits) == 1:
+            return result(fits[0], "asr-nearest-script")
+        fam = _FAMILY.get(detected)
+        if fam:
+            same = [x for x in (a, b) if _FAMILY.get(x) == fam]
+            if len(same) == 1:
+                return result(same[0], "asr-nearest-family")
+
+    # 4. 默认 A→B
+    return a, b, "default-a-to-b"

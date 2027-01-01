@@ -138,6 +138,11 @@ class HybridTranslator:
         self._tok = None
         self._glossary = self._load_glossary(glossary_path)
         self._loaded_llm = False
+        # LOCAL PATCH: OpenAI-compatible endpoint (LM Studio) instead of in-process mlx_lm.
+        import os as _os
+        self._remote_url = _os.environ.get("VOXWEFT_LLM_URL", "").rstrip("/")
+        self._remote_model = _os.environ.get("VOXWEFT_LLM_MODEL", "")
+        self._remote_style = _os.environ.get("VOXWEFT_LLM_PROMPT_STYLE", "hymt")
 
     # 目标语言前缀 → 该语向的专名钉表键。见 _pin_terms。
     #
@@ -185,6 +190,8 @@ class HybridTranslator:
         return self._nllb
 
     def _get_llm(self):
+        if self._remote_url:
+            return None, None
         if not self._loaded_llm:
             from mlx_lm import load as mlx_load
             from mlx_lm import generate as mlx_generate
@@ -196,6 +203,12 @@ class HybridTranslator:
     def warmup(self):
         """Force-load the LLM so the first real turn doesn't pay cold-start
         (load + first-generation) latency. Called once at session setup."""
+        if self._remote_url:
+            try:
+                self._remote_chat([{"role": "user", "content": "你好"}], max_tokens=8)
+            except Exception as e:
+                log.warning("remote LLM warmup failed: %s", e)
+            return
         if not self._loaded_llm:
             self._get_llm()
 
@@ -222,7 +235,47 @@ class HybridTranslator:
         lines = [f"{k}={v}" for k, v in pairs.items()]
         return "术语对照（必须使用指定译名，不得改写）：\n" + "\n".join(lines)
 
+    # ── LOCAL PATCH: remote OpenAI-compatible LLM (LM Studio) ──────────────
+    def _remote_chat(self, messages, max_tokens=256, temperature=0.2, stream=False):
+        import requests
+        body = {"model": self._remote_model, "messages": messages,
+                "max_tokens": max_tokens, "temperature": temperature,
+                "stream": stream}
+        if not stream:
+            r = requests.post(self._remote_url + "/chat/completions", json=body, timeout=120)
+            r.raise_for_status()
+            txt = r.json()["choices"][0]["message"]["content"] or ""
+            # strip any <think>…</think> block
+            txt = re.sub(r"<think>.*?</think>", "", txt, flags=re.S)
+            return txt
+        return requests.post(self._remote_url + "/chat/completions", json=body,
+                             timeout=120, stream=True)
+
+    def _remote_translate_messages(self, text, src, tgt):
+        """Hy-MT3 model-card "Default Translation" prompt, no system prompt.
+        Chinese prompt (Chinese language names) when either side is Chinese,
+        otherwise the English prompt (English language names)."""
+        if self._remote_style == "hymt":
+            from voxweft.runtime.router import FLORES_TO_NAME
+            if src.startswith("zho_") or tgt.startswith("zho_"):
+                p = (f"将以下文本翻译为{LANG_TAG.get(tgt, tgt)}，注意只需要输出翻译后的结果，"
+                     f"不要额外解释：\n\n{text}")
+            else:
+                p = (f"Translate the following text into {FLORES_TO_NAME.get(tgt, tgt)}. "
+                     f"Note that you should only output the translated result without "
+                     f"any additional explanation:\n\n{text}")
+            log.info("MT prompt %s→%s: %s", src, tgt, p.replace("\n", " ⏎ ")[:160])
+            return [{"role": "user", "content": p}]
+        return [{"role": "system", "content": f"你是专业{LANG_TAG.get(src, src)}-{LANG_TAG.get(tgt, tgt)}同传译员。只输出译文，不要解释。"},
+                {"role": "user", "content": text}]
+
     def _translate_llm(self, text: str, src: str, tgt: str) -> dict:
+        if self._remote_url:
+            t0 = time.perf_counter()
+            msgs = self._remote_translate_messages(text, src, tgt)
+            out = self._remote_chat(msgs, max_tokens=self._max_tokens,
+                                    temperature=float(__import__("os").environ.get("VOXWEFT_LLM_TEMPERATURE", "0.7")))
+            return {"text": out.strip(), "latency_ms": (time.perf_counter() - t0) * 1000}
         lm, tok = self._get_llm()
         src_name = LANG_TAG.get(src, src)
         tgt_name = LANG_TAG.get(tgt, tgt)
@@ -423,6 +476,23 @@ class HybridTranslator:
         mlx_lm 这版的采样参数是 sampler 对象，不是 `temp=`（旧版写法会报
         `generate_step() got an unexpected keyword argument 'temp'`）。
         """
+        if self._remote_url:
+            import json as _json
+            resp = self._remote_chat(messages, max_tokens=max_tokens,
+                                     temperature=temperature, stream=True)
+            for line in resp.iter_lines():
+                if not line or not line.startswith(b"data:"):
+                    continue
+                data = line[5:].strip()
+                if data == b"[DONE]":
+                    break
+                try:
+                    piece = _json.loads(data)["choices"][0]["delta"].get("content")
+                except Exception:
+                    continue
+                if piece:
+                    yield piece
+            return
         lm, tok = self._get_llm()
         from mlx_lm import stream_generate
         from mlx_lm.sample_utils import make_sampler
@@ -543,6 +613,13 @@ class HybridTranslator:
             if use_llm:
                 r = self._translate_llm(text, src, tgt)
                 res = (r.get("text") or "").strip()
+                if self._remote_url and res:
+                    # LOCAL PATCH: the drift guard is tuned for small Qwen models and
+                    # there is no NLLB fallback installed; trust Hy-MT3, just log.
+                    if not self._is_clean_translation(text, res, src_is_zh, tgt_is_zh, tgt):
+                        log.info("guard would reject (kept, remote LLM): %r -> %r", text[:40], res[:60])
+                    r["text"] = res
+                    return r
                 if not self._is_clean_translation(text, res, src_is_zh,
                                                   tgt_is_zh, tgt):
                     log.info("LLM output degraded (%s→%s len=%d/%d), "

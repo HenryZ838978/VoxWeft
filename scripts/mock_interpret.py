@@ -30,7 +30,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 async def run(a):
     import websockets
     text_file = a.text_file or os.path.join(HERE, "..", "bench", "data", "intro", f"intro_{a.src}.txt")
-    sents = [l.strip() for l in open(text_file, encoding="utf-8") if l.strip()]
+    sents = ([] if a.wav and not a.text_file else
+             [l.strip() for l in open(text_file, encoding="utf-8") if l.strip()])
     if a.save_wav:
         os.makedirs(a.save_wav, exist_ok=True)
 
@@ -73,7 +74,7 @@ async def run(a):
             rows.append((s, out_text, first_audio, total, len(pcm) / 2 / 48000))
             fa = f"{first_audio * 1000:.0f}ms" if first_audio else "—"
             print(f"[{i + 1}/{len(sents)}] first_audio={fa} total={total * 1000:.0f}ms "
-                  f"audio={len(pcm) / 2 / 48000:.2f}s\n    src: {s[:70]}\n    out: {out_text[:70]}")
+                  f"audio={len(pcm) / 2 / 48000:.2f}s\n    src: {s[:200]}\n    out: {out_text[:300]}")
             if a.save_wav and pcm:
                 import numpy as np
                 import soundfile as sf

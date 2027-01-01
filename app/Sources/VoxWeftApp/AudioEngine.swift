@@ -19,10 +19,42 @@ final class AudioEngine {
 
     /// 采集到的 16k 单声道 PCM16 帧（1024 字节）
     var onMicFrame: ((Data) -> Void)?
+    /// 原始麦克风音频（16 kHz PCM16），在回声门控之前回调，用于会话录音。
+    var onRawMic: ((Data) -> Void)?
     var onMicLevel: ((Float) -> Void)?
     var onSpeakerLevel: ((Float) -> Void)?
 
     private(set) var isRunning = false
+
+    // 回声防护（2027-01-01）：本机播放译文期间（以及播完后一小段尾音时间）不向
+    // 服务端送麦克风音频，避免外放的译文被麦克风再次收进去、又被翻译一遍。
+    // 这台 Mac 上系统回声消除（voice processing）启动失败，只能靠这个门控。
+    private let gateLock = NSLock()
+    private var playbackBusy = false
+    private var playbackEndedAt = Date.distantPast
+    private var gatedFrames = 0
+    static let echoTailSeconds: TimeInterval = 0.4
+    /// 门控期间保留最近一小段真实麦克风音频；门控结束后若其中有人声，补送出去，
+    /// 减少下一句开头被吃掉。只保留尾音阶段（播放已结束）的音频，播放期间的回声不保留。
+    private var tailRing = Data()
+    private var wasGated = false
+    private static let prerollBytes = Int(0.35 * micSampleRate) * 2
+
+    /// 麦克风回调线程调用。
+    private func micShouldBeGated() -> Bool {
+        gateLock.lock(); defer { gateLock.unlock() }
+        if playbackBusy { return true }
+        return Date().timeIntervalSince(playbackEndedAt) < Self.echoTailSeconds
+    }
+
+    /// 主线程调用：根据播放队列更新门控状态。
+    private func updatePlaybackBusy() {
+        let busy = queued > 0 || !pendingPlay.isEmpty
+        gateLock.lock()
+        if playbackBusy && !busy { playbackEndedAt = Date() }
+        playbackBusy = busy
+        gateLock.unlock()
+    }
 
     private let micFormat = AVAudioFormat(commonFormat: .pcmFormatInt16,
                                           sampleRate: micSampleRate,
@@ -61,7 +93,20 @@ final class AudioEngine {
 
     // MARK: - 生命周期
 
+    /// 会话是否希望音频处于运行状态（connect 后为 true，disconnect/stop 后为 false）。
+    /// 用于设备切换后的自动恢复。
+    private var wantsRunning = false
+    private var configObserver: NSObjectProtocol?
+    private var recoveryScheduled = false
+
+    /// 2026-12-25：启动失败后的重试等待（秒）。VP 失败后系统会拆掉语音处理聚合设备，
+    /// 紧接着立刻重建无 VP 引擎时，CoreAudio 仍在重配置（日志：
+    /// "Failed to create tap, config change pending"、outputHWFormat 无效、-10875），
+    /// 所以先等一小会儿再试。总等待上限 0.35 + 0.6 + 0.6 = 1.55 s。
+
     func start() throws {
+        wantsRunning = true
+        installConfigObserverIfNeeded()
         guard !isRunning else { return }
         // Voice processing (system AEC) is what makes speaker + mic in one
         // room work. It is not universally available: on a MacBook Pro whose
@@ -69,11 +114,66 @@ final class AudioEngine {
         // input into 7 channels and the engine's output unit then fails to
         // initialize (-10875). Try with VP first; if start() fails, rebuild
         // the engine without it. Playback is more important than AEC.
-        do {
-            try startEngine(voiceProcessing: true)
-        } catch {
-            NSLog("AudioEngine: start with voice processing failed (%@); retrying without", "\(error)")
-            try startEngine(voiceProcessing: false)
+        //
+        // 2026-12-25：失败后不立刻重试。顺序：VP → 等 350 ms → VP → 等 600 ms →
+        // 无 VP → 等 600 ms → 无 VP。同步调用（connect() 在主线程），用 Thread.sleep。
+        var lastError: Error?
+        let plan: [(vp: Bool, delay: TimeInterval)] = [
+            (true, 0), (true, 0.35), (false, 0.6), (false, 0.6),
+        ]
+        for (attempt, step) in plan.enumerated() {
+            if step.delay > 0 { Thread.sleep(forTimeInterval: step.delay) }
+            do {
+                try startEngine(voiceProcessing: step.vp)
+                if attempt > 0 {
+                    NSLog("AudioEngine: started on attempt %d (voice processing: %@)",
+                          attempt + 1, step.vp ? "on" : "off")
+                }
+                return
+            } catch {
+                lastError = error
+                NSLog("AudioEngine: start attempt %d (voice processing: %@) failed: %@",
+                      attempt + 1, step.vp ? "on" : "off", "\(error)")
+                discardEngine()
+            }
+        }
+        wantsRunning = false
+        throw lastError ?? AudioError.noInputDevice
+    }
+
+    /// 丢掉一次失败尝试留下的引擎，避免它稍后发出的配置变更通知干扰下一次尝试。
+    private func discardEngine() {
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        isRunning = false
+    }
+
+    private func installConfigObserverIfNeeded() {
+        guard configObserver == nil else { return }
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let self,
+                  let changed = note.object as? AVAudioEngine,
+                  changed === self.engine,
+                  self.wantsRunning, self.isRunning,
+                  !self.engine.isRunning,
+                  !self.recoveryScheduled else { return }
+            // 设备切换（如连续互通麦克风接入/断开）会让引擎停止。稍等 CoreAudio 稳定后重建。
+            self.recoveryScheduled = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self else { return }
+                self.recoveryScheduled = false
+                guard self.wantsRunning, !self.engine.isRunning else { return }
+                self.engine.inputNode.removeTap(onBus: 0)
+                self.isRunning = false
+                do {
+                    try self.start()
+                    NSLog("AudioEngine: restarted after audio configuration change")
+                } catch {
+                    NSLog("AudioEngine: restart after configuration change failed: %@", "\(error)")
+                }
+            }
         }
     }
 
@@ -90,6 +190,12 @@ final class AudioEngine {
         let hwFormat = input.outputFormat(forBus: 0)
         guard hwFormat.sampleRate > 0, hwFormat.channelCount > 0 else {
             throw AudioError.noInputDevice
+        }
+        // 2026-12-25：输出硬件格式无效（采样率/声道为 0）说明 CoreAudio 正在重配置，
+        // 此时 engine.start() 会以 -10875 失败；提前抛出，交给 start() 等待后重试。
+        let outHWFormat = engine.outputNode.outputFormat(forBus: 0)
+        guard outHWFormat.sampleRate > 0, outHWFormat.channelCount > 0 else {
+            throw AudioError.outputUnavailable
         }
         guard let conv = AVAudioConverter(from: hwFormat, to: micFormat) else {
             throw AudioError.converterUnavailable
@@ -116,6 +222,7 @@ final class AudioEngine {
     }
 
     func stop() {
+        wantsRunning = false
         guard isRunning else { return }
         engine.inputNode.removeTap(onBus: 0)
         player.stop()
@@ -150,14 +257,54 @@ final class AudioEngine {
 
         // 电平表（用采集后的 16k 数据算，和送给服务端的是同一份）
         onMicLevel?(Self.rms(ptr, count))
+        onRawMic?(data)
 
-        pendingMic.append(data)
+        if micShouldBeGated() {
+            // 播放中：不送真实麦克风数据（电平表照常显示），改送同样长度的静音，
+            // 这样服务端的停顿计时继续走，上一句能在播放期间正常断句。
+            pendingMic.removeAll()
+            gatedFrames += 1
+            if gatedFrames == 1 || gatedFrames % 100 == 0 {
+                NSLog("AudioEngine: mic gated during playback (%d buffers)", gatedFrames)
+            }
+            gateLock.lock(); let busy = playbackBusy; gateLock.unlock()
+            if busy {
+                tailRing.removeAll()
+            } else {
+                tailRing.append(data)
+                if tailRing.count > Self.prerollBytes {
+                    tailRing.removeFirst(tailRing.count - Self.prerollBytes)
+                }
+            }
+            wasGated = true
+            pendingMic.append(Data(count: data.count))
+        } else {
+            if wasGated {
+                wasGated = false
+                if Self.hasSpeech(tailRing) { pendingMic.append(tailRing) }
+                tailRing.removeAll()
+            }
+            pendingMic.append(data)
+        }
         let frameBytes = Self.chunkSamples * 2      // 1024
         while pendingMic.count >= frameBytes {
             let frame = pendingMic.prefix(frameBytes)
             pendingMic.removeFirst(frameBytes)
             onMicFrame?(Data(frame))
         }
+    }
+
+
+    /// 粗略判断一段 PCM16 里有没有人声。
+    private static func hasSpeech(_ data: Data) -> Bool {
+        let n = data.count / 2
+        guard n > 0 else { return false }
+        var sum = 0.0
+        data.withUnsafeBytes { raw in
+            guard let p = raw.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
+            for i in 0..<n { let v = Double(p[i]) / 32768.0; sum += v * v }
+        }
+        return (sum / Double(n)).squareRoot() > 0.02
     }
 
     // MARK: - 播放
@@ -169,6 +316,7 @@ final class AudioEngine {
             rebuildPlayback(sampleRate: sampleRate)
         }
         pendingPlay.append(data)
+        updatePlaybackBusy()
         if buffering && pendingPlay.count < prerollBytes {
             scheduleFlushTimer()           // 句子比 preroll 还短时兜底
             return
@@ -236,10 +384,12 @@ final class AudioEngine {
             onSpeakerLevel?(Self.rms(ch, n))
         }
         queued += 1
+        updatePlaybackBusy()
         player.scheduleBuffer(buf) { [weak self] in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.queued -= 1
+                self.updatePlaybackBusy()
                 // 队列见底 = 服务端没跟上。回到攒料状态，下一次攒够 preroll
                 // 再续播，而不是每来一块播一块地断续。
                 if self.queued == 0 && self.pendingPlay.count < self.prerollBytes {
@@ -270,6 +420,7 @@ final class AudioEngine {
         pendingPlay.removeAll()
         buffering = true
         queued = 0
+        updatePlaybackBusy()
         player.stop()
         player.play()
     }
@@ -296,13 +447,16 @@ final class AudioEngine {
     enum AudioError: LocalizedError {
         case noInputDevice
         case converterUnavailable
+        case outputUnavailable
 
         var errorDescription: String? {
             switch self {
             case .noInputDevice:
-                return "No microphone. Check System Settings › Sound › Input."
+                return "没有检测到麦克风。请到「系统设置 › 声音 › 输入」中检查。"
             case .converterUnavailable:
-                return "Could not build audio converter (hardware sample rate 0?)."
+                return "无法创建音频转换器（硬件采样率可能为 0）。"
+            case .outputUnavailable:
+                return "音频输出设备暂时不可用，请稍后重新连接。"
             }
         }
     }

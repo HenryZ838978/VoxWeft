@@ -54,6 +54,15 @@ user, read [`docs/AGENT-SETUP.md`](docs/AGENT-SETUP.md) — it is written for yo
 
 ---
 
+## macOS app features on this branch
+
+- **Automatic two-way translation (自动互译):** Choose a language pair; the app detects which of the two languages was spoken and translates into the other. Click **开始互译** to listen continuously and **停止** to stop.
+- **Session recordings and transcripts:** Each automatic translation session can save the original microphone audio, the translated speech, and bilingual Markdown, text, and SRT transcripts to ~/Documents/VoxWeft记录/. This is on by default and can be turned off in settings.
+- **Languages and voices:** Search all 102 Hy-MT3 languages, adjust speech speed with pitch-preserving time stretching, and choose a default, male, female, or imported custom voice.
+- **Responsive Simplified Chinese interface:** The layout scales with the window, and the conversation transcript follows new entries unless the user scrolls up to read earlier ones.
+- **Backend lifecycle:** The app starts the local LM Studio and VoxWeft backend on launch and stops it on quit. This integration expects the repository at ~/VoxWeft; see [app/README.md](app/README.md).
+- **Stability:** Invalid saved server addresses are ignored, and audio engine startup retries if the audio device fails.
+
 ## Three layers, one repo
 
 ```
