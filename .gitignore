@@ -23,3 +23,36 @@ app/.build/
 app/*.app
 # design candidates are large and unpicked; only <lang>_<role>.wav + voices.json ship
 samples/voices/*_[0-9].wav
+
+# Local outputs, recordings and personal settings
+/out/
+*.log
+/voices/
+/tts_speed
+/tts_voice
+VoxWeft记录/
+/finish_setup.sh
+
+# Local builds and backups
+/app/build*/
+*.app/
+*.app
+/*.app.bak*/
+/VoxWeft*.app*
+*.bak
+*.bak-*
+*.orig
+*~
+/app/src-bak-*/
+
+# Additional environments, model weights and credentials
+/venv/
+*.gguf
+*.onnx
+*.ckpt
+*.pth
+.env
+.env.*
+*.pem
+*.key
+*.p12

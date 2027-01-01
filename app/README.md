@@ -30,10 +30,20 @@ compiling anything. A real build is 30+ s.
 
 ## Run
 
-1. `voxweft bridge` and `voxweft serve` running (see the root README).
-2. Launch the app, set the URL (`ws://127.0.0.1:3100/ws/voice/v2`), Connect.
+Launch `/Applications/VoxWeft.app`. On start the app runs `~/VoxWeft/voxweft_up.sh`
+in the background: it starts the LM Studio server on port 1234 if needed, loads
+Hy-MT3 under the identifier `hy-mt3`, and starts `voxweft bridge` / `voxweft serve`
+if they are not already listening. The header shows **starting / ready / error**;
+once ready, the app connects on its own. The first launch can take 10–30 seconds
+while the model loads.
+
+Quit with Cmd+Q or by closing the window. That runs `~/VoxWeft/voxweft_down.sh`,
+which stops the interpreter and unloads Hy-MT3 (about 31 GB). The LM Studio app
+itself is left running. A force-quit (`kill -9`) skips that cleanup.
+
+1. Launch the app and wait until the header says ready / connected.
    macOS will ask for microphone permission once.
-3. Pick mode and languages. Hold the big button to talk; release to translate.
+2. Pick mode and languages. Hold the big button to talk; release to translate.
    `▶︎ Play repo intro` runs the six bundled sentences without a microphone.
 
 ## Recording a demo
@@ -52,3 +62,8 @@ the point.
   click aborts inside `_ButtonGesture` (DEVLOG §7.2); everything is a gesture.
 * Capture and playback share one `AVAudioEngine` with voice processing on, so
   the system AEC has the playback signal as reference. Two engines = no AEC.
+
+## 0.3.0 — all 102 Hy-MT3 languages
+- Single source of truth: `voxweft/runtime/languages.py` (names, Hy-MT3 codes, ASR/TTS capability).
+- After editing it, run `python scripts/gen_swift_languages.py` to regenerate `LanguageTable.swift`.
+- Pickers are searchable (Chinese / English / pinyin / code); no source ASR → type text; no reliable TTS → text only (`tts_skipped`).
